@@ -16,13 +16,14 @@
 
 | 用途 | 记录类型 | 主机名 | 记录值 |
 | --- | --- | --- | --- |
-| Resend 退信路由（Return-Path） | `MX` | `send.binxian.dpdns.org` | `10 feedback-smtp.ap-northeast-1.amazonses.com` |
-| Resend 发件 SPF | `TXT` | `send.binxian.dpdns.org` | `v=spf1 include:amazonses.com ~all` |
+| Resend Forge Return-Path（DNS-only） | `CNAME` | `frg.binxian.dpdns.org` | `send.forge.rmta.net` |
+| Resend 传统退信路由（Return-Path） | `MX` | `send.binxian.dpdns.org` | `10 feedback-smtp.ap-northeast-1.amazonses.com` |
+| Resend 传统发件 SPF | `TXT` | `send.binxian.dpdns.org` | `v=spf1 include:amazonses.com ~all` |
 | Resend DKIM 签名 | `TXT` | `resend._domainkey.binxian.dpdns.org` | Resend 分配的 RSA 公钥 |
 | 域名 DMARC 策略 | `TXT` | `_dmarc.binxian.dpdns.org` | `v=DMARC1; p=quarantine; adkim=r; aspf=r; pct=100;` |
 | 根域 SPF（Cloudflare Email Routing） | `TXT` | `binxian.dpdns.org` | `v=spf1 include:_spf.mx.cloudflare.net ~all` |
 
-Resend 使用 `send.binxian.dpdns.org` 作为信封发件人完成 SPF 校验，使用 `resend._domainkey.binxian.dpdns.org` 对根域签名以通过 DMARC `adkim=r` 对齐。
+`binxian.dpdns.org` 已启用 Resend Forge（`frg.binxian.dpdns.org` 为纯 DNS 解析、关闭 Cloudflare 代理，与传统 `send.binxian.dpdns.org` 共存以平滑切换）；DKIM 通过 `resend._domainkey.binxian.dpdns.org` 对根域签名以通过 DMARC `adkim=r` 对齐。
 
 ## Webhook 与 Cloudflare Access 边界
 
