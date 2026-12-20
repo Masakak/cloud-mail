@@ -1,103 +1,56 @@
 # CLAUDE.md
 
-This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+Cloud Mail —— 基于 Cloudflare Workers 的自建邮箱服务。前后端均为 JavaScript（ES Modules），包管理器统一使用 `pnpm`。
 
-## 项目概览
-
-Cloud Mail —— 基于 Cloudflare Workers 的自建邮箱服务。前后端均为 JavaScript（ES Modules），无 TypeScript。包管理器统一使用 pnpm。
-
-## 常用命令
-
-### 后端 (mail-worker/)
+## 构建与验收命令
 
 ```bash
-cd mail-worker
-pnpm install          # 安装依赖
-pnpm dev              # 本地开发（wrangler dev --config wrangler-dev.toml）
-pnpm deploy           # 部署到 Cloudflare Workers
-pnpm test             # 部署到测试环境（wrangler deploy --config wrangler-test.toml）
+# 前端 (mail-vue/)：生产构建输出到 ../mail-worker/dist
+pnpm --dir mail-vue install --frozen-lockfile
+pnpm --dir mail-vue run build        # 生产构建（dev 连 127.0.0.1:8787，remote 连线上）
+
+# 后端 (mail-worker/)
+pnpm --dir mail-worker install --frozen-lockfile
+pnpm --dir mail-worker run dev       # 本地开发（wrangler-dev.toml）
+pnpm --dir mail-worker exec wrangler deploy --dry-run   # 部署前打包与绑定校验
 ```
 
-### 前端 (mail-vue/)
+后端格式化配置在 `mail-worker/.prettierrc`，前后端均无 ESLint。改动 Worker 配置或代码后，以 `mail-vue` 构建通过且 `wrangler deploy --dry-run` 绑定清单完整为验收基线。
 
-```bash
-cd mail-vue
-pnpm install          # 安装依赖
-pnpm dev              # 本地开发（连接本地后端 http://127.0.0.1:8787/api）
-pnpm build            # 生产构建（输出到 ../mail-worker/dist）
-pnpm remote           # 远程模式开发（连接线上 API）
-```
+## 架构概览
 
-### 格式化
-
-后端有 Prettier 配置（`mail-worker/.prettierrc`），前端无格式化配置。两个子项目均无 ESLint 配置。
-
-## 架构设计
-
-### 请求流向
+### Worker 请求入口（`mail-worker/src/index.js`）
 
 ```
-浏览器 → Cloudflare Worker (index.js fetch)
-  ├── /api/* → Hono 路由 → api/ → service/ → D1/KV/R2
-  ├── /static/*, /attachments/* → KV 对象存储直接返回
-  └── 其他路径 → env.assets.fetch (前端 SPA 静态文件)
+请求 → Cloudflare Worker
+  ├── /realtime                       → WebSocket 升级 → MailHub Durable Object
+  ├── /proxy                          → proxyService 代理站外邮件图片（防追踪）
+  ├── /api/*                          → Hono 路由（hono/webs.js → api/ → service/ → dao/ & entity/）
+  ├── /oss/*, /static/*, /attachments/* → r2Service.toObjResp 统一存储代理（优先级 S3 > R2 > KV）
+  └── 其他静态路径                     → Cloudflare Assets 直接服务（run_worker_first 仅放行上述动态路径）
 ```
 
-另有独立的 `email` handler 处理 Cloudflare Email Routing 的入站邮件（PostalMIME 解析），以及 `scheduled` handler 执行每日定时任务（清理验证记录、重置日发件量、完成收件）。
+- **入站邮件（`email/email.js`）**：Cloudflare Email Routing → PostalMIME 解析 → 黑名单过滤 → 写 D1 `email`/`attachments` → 按配置执行 Workers AI 验证码提取、Telegram 推送、Webhook、邮件转发与 WebSocket 实时通知。
+- **定时任务（`scheduled`，Cron `0 * * * *`）**：清理验证记录、UTC 0 点重置日发件量、补全收件、按保留天数自动清理旧邮件、刷新分析缓存、清理未绑定 OAuth 用户。
 
-### 后端分层（mail-worker/src/）
+### 关键约定与暗知识
 
-- **api/** —— 路由处理层，每文件负责一组路由，直接绑定到 Hono app。仅做参数提取和响应组装，业务逻辑委托给 service
-- **service/** —— 业务服务层，核心逻辑所在。每个 service 对应一个数据实体或功能域
-- **entity/** —— Drizzle ORM 实体定义 + 数据库初始化。`orm.js` 创建 drizzle 实例
-- **security/security.js** —— 全局中间件：JWT 校验（存储在 KV 中，TTL 由 `TOKEN_EXPIRE` 控制）、RBAC 权限检查。`exclude` 列表定义无需认证的路径，`requirePerms` 定义需要权限验证的路径，`premKey` 定义权限标识到路径的映射
-- **init/init.js** —— 数据库版本化迁移系统。调用 `/api/init/<jwt_secret>` 触发，按 v1 → v1.1 → ... → v2.9 顺序执行 ALTER TABLE / CREATE TABLE 语句，每个迁移用 try-catch 包裹，幂等设计
-- **hono/hono.js** —— Hono 实例创建、CORS、全局异常处理。识别 KV/D1 未绑定的错误并返回中文提示
-- **model/result.js** —— 统一响应格式 `{ code, success, data, message }`
-- **email/email.js** —— 使用 PostalMIME 解析入站邮件流，提取附件、写入 D1 数据库
+- **认证与 RBAC**：JWT 存 KV（`auth-uid:<userId>`，TTL 30 天，`const/constant.js` 的 `AUTH_GEN` 控制全局令牌代际）；`security/security.js` 维护 `exclude`、`requirePerms` 与 `premKey` 路由权限映射。
+- **开关常量惯例**：`const/entity-const.js` 中 `settingConst` 的多数开关以 `0` 表示开启、`1` 表示关闭（如 `aiCode`、`loginVerify`、`register`、`forwardStatus`），修改系统设置逻辑前以该文件为准。
+- **对象存储与防 XSS**：`r2Service` 读取小写绑定 `env.r2`，响应头经 `utils/att-headers.js` 统一加固；前端使用 DOMPurify 清洗邮件 HTML。
+- **邮件发送与转发**：支持 Cloudflare Email Sending（`env.email`）与 Resend SDK；站内转发使用 `env.forward`。
+- **数据库迁移**：D1（SQLite）+ Drizzle ORM，幂等迁移集中在 `init/init.js`（`intDB`、`v2_3DB`–`v3_6DB`）。变更表结构或 `setting` 列后调用 `GET /api/init/<jwt_secret>` 完成迁移并刷新 KV `setting:` 缓存。
+- **前端结构（`mail-vue/src/`）**：`init/` 负责启动序列（站点配置 → 用户信息 → 动态路由），`websocket/` 维护实时推送连接，`store/` 使用 Pinia + 持久化，`perm/v-perm.js` 控制按钮级权限显隐。
 
-### 前端分层（mail-vue/src/）
+## Cloudflare 部署与绑定约束
 
-- **views/** —— 页面组件，按功能模块划分
-- **layout/** —— 布局框架（侧栏、顶栏、主体内容区、撰写弹窗）
-- **store/** —— Pinia 状态管理，启用 `pinia-plugin-persistedstate` 持久化
-- **request/** —— API 请求函数，与后端 api/ 路由一一对应
-- **router/** —— Vue Router，带导航守卫（检查登录状态和用户信息加载）
-- **init/** —— 应用入口初始化序列：获取网站配置 → 获取用户信息 → 根据权限动态注册路由
-- **perm/v-perm.js** —— 自定义指令，前端 RBAC 控制元素显隐
-
-### 认证与权限
-
-JWT 存储在 KV 中（key: `auth_info:<userId>`），每次请求校验 token 是否存在于 `tokens` 数组。支持多端登录。每日首次请求会刷新用户信息（日发件量等）。权限系统采用 RBAC 模型：角色(role) → 权限(perm) → 路由映射。
-
-### 邮件发送与接收
-
-- **发送**：集成 Resend SDK，邮件记录先写入 D1，状态由 `status` 字段追踪
-- **接收**：Cloudflare Email Routing → Worker `email` handler → PostalMIME 解析 → 写入 `email` 表 + 提取附件到 `attachments` 表 → 可选转发到 Telegram Bot / 其他邮箱
-- **附件**：存储在 R2，通过 `/attachments/<key>` 路径访问
-
-### 数据库
-
-D1（SQLite 兼容），使用 Drizzle ORM。核心表：`user`, `account`, `email`, `attachments`, `setting`, `role`, `perm`, `role_perm`, `star`, `reg_key`, `verify_record`, `oauth`。索引使用 COLLATE NOCASE 确保邮箱地址大小写不敏感。
-
-## 多环境配置
-
-Wrangler 配置文件按用途区分：`wrangler.toml`（生产模板）、`wrangler-dev.toml`（本地开发）、`wrangler-test.toml`（测试）、`wrangler-action.toml`（CI/CD）。前端通过 Vite mode 区分：`dev`（本地后端）、`release`（生产）、`remote`（远程后端）。
-
-## CI/CD
-
-GitHub Actions（`deploy-cloudflare.yml`）：push 到 main 分支时，构建前端 → 配置环境变量替换 → 创建/复用 D1 和 KV → 部署 Worker → 调用 `/api/init/<secret>` 初始化数据库迁移。
+- **生产部署链路**：Cloudflare Workers Builds 监听 `Masakak/cloud-mail` 的 `main` 分支（根目录 `/mail-worker`，命令 `npx wrangler deploy`）。
+- **配置边界**：[mail-worker/wrangler.toml](mail-worker/wrangler.toml) 声明全部资源绑定（`db`、`kv`、`r2`、`ws`、`ai`、`forward`、`assets`）以及 `keep_vars = true`、`workers_dev = false`、`preview_urls = false`；保持 D1/KV/R2 绑定显式声明，避免自动部署覆盖线上绑定。
+- **机密与路由**：`admin`、`domain`、`jwt_secret` 与自定义域名 `mail.binxian.dpdns.org`（前置 Cloudflare Access）在 Cloudflare Dashboard 维护，密钥不进仓库。
+- **分支触发**：账号配置了非 `main` 分支的 `wrangler versions upload` 触发器，纯本地备份分支保留在本地即可。
 
 ## Agent skills
 
-### Issue tracker
-
-Issues and specs are tracked as GitHub Issues in `Masakak/cloud-mail` via `gh`. See `docs/agents/issue-tracker.md`.
-
-### Triage labels
-
-Uses the five default canonical labels (`needs-triage`, `needs-info`, `ready-for-agent`, `ready-for-human`, `wontfix`). See `docs/agents/triage-labels.md`.
-
-### Domain docs
-
-Single-context layout (`GLOSSARY.md` and `docs/adr/` at the repo root). See `docs/agents/domain.md`.
+- **Issue tracker**：处理需求、缺陷或规划任务前读 `docs/agents/issue-tracker.md`（使用 `gh` 管理 `Masakak/cloud-mail` Issues）。
+- **Triage labels**：分诊或标记 Issue 前读 `docs/agents/triage-labels.md`。
+- **Domain docs**：探索领域概念或记录架构决策前读 `docs/agents/domain.md`（单上下文布局：仓库根 `GLOSSARY.md` 与 `docs/adr/`）。
