@@ -38,7 +38,7 @@ pnpm --dir mail-worker exec wrangler deploy --dry-run   # 部署前打包与绑�
 - **认证与 RBAC**：JWT 存 KV（`auth-uid:<userId>`，TTL 30 天，`const/constant.js` 的 `AUTH_GEN` 控制全局令牌代际）；`security/security.js` 维护 `exclude`、`requirePerms` 与 `premKey` 路由权限映射。
 - **开关常量惯例**：`const/entity-const.js` 中 `settingConst` 的多数开关以 `0` 表示开启、`1` 表示关闭（如 `aiCode`、`loginVerify`、`register`、`forwardStatus`），修改系统设置逻辑前以该文件为准。
 - **对象存储与防 XSS**：`r2Service` 读取小写绑定 `env.r2`，响应头经 `utils/att-headers.js` 统一加固；前端使用 DOMPurify 清洗邮件 HTML。
-- **邮件发送与转发**：支持 Cloudflare Email Sending（`env.email`）与 Resend SDK；站内转发使用 `env.forward`。
+- **邮件发送与转发**：支持 Cloudflare Email Sending（`env.email`）与 Resend SDK；站内转发使用 `env.forward`。排查发件、DNS 认证、Resend 限额或 Webhook 回调前读 `docs/resend.md`。
 - **数据库迁移**：D1（SQLite）+ Drizzle ORM，幂等迁移集中在 `init/init.js`（`intDB`、`v2_3DB`–`v3_6DB`）。变更表结构或 `setting` 列后调用 `GET /api/init/<jwt_secret>` 完成迁移并刷新 KV `setting:` 缓存。
 - **前端结构（`mail-vue/src/`）**：`init/` 负责启动序列（站点配置 → 用户信息 → 动态路由），`websocket/` 维护实时推送连接，`store/` 使用 Pinia + 持久化，`perm/v-perm.js` 控制按钮级权限显隐。
 
